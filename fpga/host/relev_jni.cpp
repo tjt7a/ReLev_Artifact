@@ -58,9 +58,13 @@ void throwIOException(JNIEnv *env, const std::string &message) {
  * Rebase positions onto the sequence and drop records that are not genome
  * candidates.
  *
- * ReLev's position counter is never reset between kernel invocations, is
- * device-global, and survives load_xclbin, so a call's positions carry an
- * arbitrary base: the total input submitted to the device before it (mod 2^32).
+ * A kernel that resets its state on every invocation consumes the pattern
+ * block as configuration and reports each match at its 1-based end position
+ * in the sequence, so its base is 0. Images built before the kernel reset its
+ * state behave that way only on the first invocation after the device is
+ * programmed. On later invocations their position counter keeps running (it is
+ * device-global and survives load_xclbin), so positions carry an arbitrary
+ * base: the total input submitted to the device before the call (mod 2^32).
  * That base cannot be assumed, but it can be measured. The first
  * 32 * NUM_AUTOMATA input bytes are the pattern block, and the kernel scans it
  * like any other input, so every guide matches its own text there. Guide g's
@@ -74,6 +78,9 @@ void throwIOException(JNIEnv *env, const std::string &message) {
  * present. With a nonzero edit distance, shorter self-alignments also match at
  * the positions just before the exact one, so several consecutive values
  * satisfy that test; the exact match is the last, so the largest one is B.
+ * When the self-matches are absent the pattern block was not scanned, which is
+ * the base-0 case; every position must then already lie inside the sequence
+ * window, and anything else is an error.
  *
  * Records at or before B are pattern-block matches; records past inputLength
  * are matches in the alignment padding. Neither has a genomic coordinate, so
@@ -91,8 +98,9 @@ std::size_t rebasePositions(
         matchCount++;
     }
     if (matchCount == 0) {
-        throw std::runtime_error(
-                "FPGA returned no records, not even the pattern-block self-matches");
+        // Only a kernel that does not scan the pattern block can return nothing.
+        matches[0] = Match{};
+        return sizeof(Match);
     }
 
     // The first record is emitted while the pattern block is being scanned, so
@@ -127,13 +135,20 @@ std::size_t rebasePositions(
             found = true;
         }
     }
-    if (!found) {
-        throw std::runtime_error(
-                "Cannot determine the FPGA position base: the pattern-block "
-                "self-matches are not all present in the output");
-    }
-
     const std::uint32_t sequenceWindow = static_cast<std::uint32_t>(paddedBytes - patternBytes);
+    if (!found) {
+        // No self-matches: the pattern block was consumed as configuration, so
+        // positions are already relative to the sequence.
+        for (std::size_t index = 0; index < matchCount; index++) {
+            if (matches[index].pos == 0 || matches[index].pos > sequenceWindow) {
+                throw std::runtime_error(
+                        "Cannot determine the FPGA position base: the pattern-block "
+                        "self-matches are not all present, and position "
+                        + std::to_string(matches[index].pos)
+                        + " is outside this invocation's input");
+            }
+        }
+    }
     std::size_t kept = 0;
     for (std::size_t index = 0; index < matchCount; index++) {
         std::uint32_t rebased = matches[index].pos - base;

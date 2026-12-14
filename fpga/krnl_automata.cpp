@@ -66,13 +66,17 @@ static void read_input(InputPack *in, hls::stream<InputPacket> &outStream, int n
 // Mark input data as either configuration data or genome data
 static void mark_input_packets(hls::stream<InputPacket> &inStream, hls::stream<InputPacket> &inStreamMarked)
 {
-    static UINT packetcounter = 0;
-    static UBYTE ragg_id = 0;
-    static UBYTE pattern_id = 0;
-
-    packetcounter = 0;
-    ragg_id = 0;
-    pattern_id = 0;
+    // Per-invocation state: the kernel is invoked once per chromosome strand,
+    // and every invocation starts with a fresh pattern block.
+    //
+    // The configuration window is tracked with an explicit flag, and the
+    // counter only advances inside it. Do not replace this with
+    // `packetcounter < NUM_AUTOMATA` on a counter that is reset per call:
+    // Vitis HLS 2023.2 compiles that test to `packetcounter == NUM_AUTOMATA`,
+    // so every packet after the first data packet is marked as configuration
+    // again, the done packet is swallowed, and the kernel never finishes.
+    UINT packetcounter = 0;
+    BOOL configuring = true;
 
     while (1)
     {
@@ -80,22 +84,28 @@ static void mark_input_packets(hls::stream<InputPacket> &inStream, hls::stream<I
 
         InputPacket inPack;
         inStream.read(inPack);
+
         InputPacket outPack = {};
 
-        if (packetcounter < NUM_AUTOMATA)
+        // The first NUM_AUTOMATA packets carry one guide each
+        if (configuring)
         {
-            ragg_id = packetcounter / RAGG_SIZE;
-            pattern_id = packetcounter % RAGG_SIZE;
-
-            outPack.ragg_id = ragg_id;
-            outPack.pattern_id = pattern_id;
+            outPack.ragg_id = packetcounter / RAGG_SIZE;
+            outPack.pattern_id = packetcounter % RAGG_SIZE;
             outPack.config = true;
+
+            packetcounter += 1;
+            if (packetcounter == NUM_AUTOMATA)
+            {
+                configuring = false;
+            }
         }
         else
         {
             outPack.config = false;
             outPack.done = inPack.done;
         }
+
         for (int i = 0; i < INPUT_PACKETSIZE; i++)
         {
 #pragma HLS UNROLL
@@ -103,7 +113,6 @@ static void mark_input_packets(hls::stream<InputPacket> &inStream, hls::stream<I
         }
 
         inStreamMarked.write(outPack);
-        packetcounter += 1;
 
         if (outPack.done == 1)
         {
