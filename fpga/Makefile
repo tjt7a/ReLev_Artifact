@@ -27,7 +27,7 @@ LFLAGS := -L$(XILINX_XRT)/lib -lOpenCL -lxrt_coreutil -lrt -luuid
 CMD_ARGS:= automata.${TARGET}.xclbin ../input/chr1.txt ../patterns/128guides.txt 0
 
 # primary build targets
-.PHONY: automata xclbin host jni all
+.PHONY: automata xclbin host jni all csim cosim
 
 automata: $(AUTOMATA_XO)
 xclbin:  $(XCLBIN)
@@ -35,6 +35,12 @@ host: $(HOST_EXE)
 jni: $(JNI_LIB)
 
 all: xclbin host 
+
+# Multi-call kernel test (krnl_automata_multicall_test.cpp). Projects are
+# written under all_builds/, which is not tracked.
+csim cosim:
+	mkdir -p all_builds/hls_test
+	cd all_builds/hls_test && MODE=$@ $(XILINX_HLS)/bin/vitis_hls -f $(CURDIR)/run_multicall.tcl
 
 clean:
 	-$(RM) $(EMCONFIG_FILE) $(HOST_EXE) $(JNI_LIB) $(XCLBIN)

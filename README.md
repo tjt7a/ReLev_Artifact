@@ -159,3 +159,17 @@ The Levenshtein Automaton is implemented in automata_single_file.cpp. This file 
 fpga/run_hls.tcl contains the TCL script for simulating the overlay on the full design, but for a small part of the first human chromosome for testing and debugging. To run:
 1. Update the input_filename and pattern_filename in fpga/kernel_automata_test.cpp to reflect the location of the repository and input files.
 2. Run the simulation; this will take several minutes - `cd fpga; vitis_hls -f run_hls.tcl`
+
+### Multi-call test ###
+
+fpga/krnl_automata_multicall_test.cpp calls the kernel five times in one run with different guide sets and edit distances, and checks the records of every call. The kernel is invoked repeatedly on a programmed device, so this is the test that shows it re-reads its guides and edit distance and restarts its position counter on each call. It generates its own guides and genome and needs no input files.
+
+With the Vitis HLS environment loaded:
+
+```bash
+cd fpga
+make csim    # C simulation (about 20 minutes)
+make cosim   # C simulation, synthesis, then simulation of the generated RTL (about 2 hours)
+```
+
+Each prints one `CALL` line per invocation and ends with `RESULT PASS` or `RESULT FAIL`. Run `make cosim` after any change to krnl_automata.cpp or the automaton, before building an image: it simulates the RTL that HLS actually generated, which is the only way short of hardware to catch an HLS miscompile, and it takes far less time than the link step.
