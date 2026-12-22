@@ -3,6 +3,10 @@ EMCONFIGUTIL := $(XILINX_VITIS)/bin/emconfigutil
 TARGET:= hw
 DEVICE:= /opt/xilinx/platforms/xilinx_u280_gen3x16_xdma_1_202211_1/xilinx_u280_gen3x16_xdma_1_202211_1.xpfm 
 
+# 1 builds the automata stage that takes one clock per symbol
+# (compute_automata_flat in krnl_automata.cpp); 0 builds the original stage.
+FLAT ?= 1
+
 # kernel targets
 AUTOMATA_XO := automata.$(TARGET).xo
 XCLBIN := automata.$(TARGET).xclbin
@@ -51,7 +55,7 @@ cleanall: clean
 # kernel rules
 $(AUTOMATA_XO): krnl_automata.cpp automata_single_file.cpp
 	$(RM) $@
-	$(VPP) $(VPP_OPTS) -c --hls.clock 500000000:krnl_automata -k krnl_automata -I'$(<D)' -o $@ $+
+	$(VPP) $(VPP_OPTS) -c --hls.clock 500000000:krnl_automata -k krnl_automata -I'$(<D)' -DRELEV_FLAT_AUTOMATA=$(FLAT) -o $@ $+
 
 $(XCLBIN): $(AUTOMATA_XO)
 	$(VPP) $(VPP_OPTS) $(VPP_LINK_OPTS) -l -o $@ $+

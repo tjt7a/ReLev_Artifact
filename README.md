@@ -160,6 +160,10 @@ fpga/run_hls.tcl contains the TCL script for simulating the overlay on the full 
 1. Update the input_filename and pattern_filename in fpga/kernel_automata_test.cpp to reflect the location of the repository and input files.
 2. Run the simulation; this will take several minutes - `cd fpga; vitis_hls -f run_hls.tcl`
 
+### Automata stage ###
+
+The kernel's automata stage (`compute_automata_flat` in fpga/krnl_automata.cpp) takes one clock per input symbol. The original stage, which Vitis HLS 2023.2 schedules at 58 clocks per 32 symbols, is still in the file and is built with `make FLAT=0 automata xclbin`. Both produce the same match records. On an Alveo U280 the human genome (both strands, 128 guides, edit distance 6) takes 22.5 s of kernel time with the default stage at 286.3 MHz, against 37.1 s with the original at 300 MHz.
+
 ### Multi-call test ###
 
 fpga/krnl_automata_multicall_test.cpp calls the kernel five times in one run with different guide sets and edit distances, and checks the records of every call. The kernel is invoked repeatedly on a programmed device, so this is the test that shows it re-reads its guides and edit distance and restarts its position counter on each call. It generates its own guides and genome and needs no input files.

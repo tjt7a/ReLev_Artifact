@@ -258,6 +258,115 @@ void compute_automata(hls::stream<InputPacket> &inStream, hls::stream<Match> &ou
     }
 }
 
+// The same group of automata with the sequence handled in a single loop.
+//
+// compute_automata above restarts a 32-iteration pipeline for every packet,
+// and Vitis HLS 2023.2 schedules 58 clocks for each packet of 32 symbols: 1.8
+// clocks per symbol. Here the group's RAGG_SIZE guide packets are handled
+// first (the splitter delivers exactly those before any sequence packet), and
+// then one loop runs for the rest of the call, taking a new packet every 32
+// iterations, so a symbol costs one clock. The automata see the same symbols
+// in the same order, so the match records are identical.
+//
+// This is the default; build with -DRELEV_FLAT_AUTOMATA=0 for the stage above.
+template <UBYTE ragg_id>
+void compute_automata_flat(hls::stream<InputPacket> &inStream, hls::stream<Match> &outStream)
+{
+#pragma HLS INLINE OFF
+#pragma HLS FUNCTION_INSTANTIATE variable = ragg_id
+
+    Match donematch = {0, 0, ragg_id};
+    static UINT counter = 0;
+
+    static automata_0 automata0[RAGG_SIZE] = {};
+#pragma HLS array_partition variable = automata0 type = complete
+
+    counter = 0;
+
+    // Every call starts with this group's RAGG_SIZE guide packets.
+    for (int guide = 0; guide < RAGG_SIZE; guide++)
+    {
+        InputPacket inPack;
+        inStream.read(inPack);
+        uint8_t pattern_id = inPack.pattern_id;
+        UBYTE symbols[INPUT_PACKETSIZE];
+        for (int i = 0; i < INPUT_PACKETSIZE; i++)
+        {
+#pragma HLS unroll
+            symbols[i] = inPack.symbols[i];
+        }
+        UBYTE lev_distance = inPack.symbols[31];
+
+        for (int i = 0; i < 23; i++)
+        {
+#pragma HLS pipeline II = 1
+            automata0[pattern_id].configure(symbols[i], i, pattern_id);
+        }
+
+        automata0[pattern_id].reset(pattern_id);
+        automata0[pattern_id].set_lev_distance(lev_distance);
+    }
+
+    InputPacket current = {};
+    ap_uint<5> symbol_i = 0; // INPUT_PACKETSIZE is 32, so this wraps by itself
+
+    while (1)
+    {
+#pragma HLS pipeline II = 1
+        if (symbol_i == 0)
+        {
+            inStream.read(current);
+            if (current.done)
+            {
+                break;
+            }
+        }
+
+        UBYTE symbol = current.symbols[symbol_i];
+
+        ap_uint<1> result[RAGG_SIZE] = {0};
+#pragma HLS array_partition variable = result type = complete
+
+        ap_uint<RAGG_SIZE> combined_result = 0;
+
+        for (int automata_id = 0; automata_id < RAGG_SIZE; automata_id++)
+        {
+#pragma HLS UNROLL
+            automata0[automata_id].step(symbol, result[automata_id], automata_id);
+        }
+
+        for (int automata_id = 0; automata_id < RAGG_SIZE; automata_id++)
+        {
+#pragma HLS UNROLL
+            combined_result[automata_id] = result[automata_id];
+        }
+
+        USHORT ridPlusOne = combined_result.to_int();
+
+        if (ridPlusOne != 0)
+        {
+            Match match;
+            match.ridPlusOne = ridPlusOne;
+            match.ragg_id = ragg_id;
+            match.valid = 1;
+            match.pos = counter;
+            outStream.write(match);
+        }
+
+        counter += 1;
+        symbol_i += 1;
+    }
+
+    outStream.write(donematch);
+}
+
+#ifndef RELEV_FLAT_AUTOMATA
+#define RELEV_FLAT_AUTOMATA 1
+#endif
+#if RELEV_FLAT_AUTOMATA
+#define compute_automata compute_automata_flat
+#endif
+
 #define LOOP(n)                                                   \
     for (int i = 0; i < n; i++)                                   \
     {                                                             \
