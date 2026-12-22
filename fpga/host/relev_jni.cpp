@@ -1,11 +1,18 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_set>
 #include <vector>
 
@@ -184,6 +191,103 @@ std::size_t resultBytes(const MatchPack *output, std::size_t outputBytes) {
     throw std::runtime_error("FPGA output buffer does not contain a termination record");
 }
 
+/*
+ * Identity of a file's contents as far as caching is concerned: if the path,
+ * size or modification time changes, whatever was derived from it is redone.
+ */
+struct FileStamp {
+    std::string path;
+    long long size = -1;
+    long long mtimeSeconds = 0;
+    long mtimeNanoseconds = 0;
+
+    bool operator==(const FileStamp &other) const {
+        return path == other.path && size == other.size
+                && mtimeSeconds == other.mtimeSeconds && mtimeNanoseconds == other.mtimeNanoseconds;
+    }
+};
+
+FileStamp stampOf(const char *path) {
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        throw std::runtime_error(std::string("Cannot read ") + path + ": " + std::strerror(errno));
+    }
+    FileStamp stamp;
+    stamp.path = path;
+    stamp.size = static_cast<long long>(info.st_size);
+    stamp.mtimeSeconds = static_cast<long long>(info.st_mtim.tv_sec);
+    stamp.mtimeNanoseconds = info.st_mtim.tv_nsec;
+    return stamp;
+}
+
+/*
+ * State kept between calls. AutoFFinder calls run() once per chromosome and
+ * strand, always with the same image and guide file, so the device is opened,
+ * the image loaded and the guide file parsed once and reused. Each is redone
+ * only if its file changes. Everything here is guarded by sessionMutex, which
+ * also serializes use of the one kernel instance.
+ */
+struct Session {
+    FileStamp xclbin;
+    std::unique_ptr<xrt::device> device;
+    std::unique_ptr<xrt::kernel> kernel;
+
+    FileStamp patternsFile;
+    std::vector<std::vector<uint8_t>> patterns;
+};
+
+std::mutex sessionMutex;
+Session session;
+
+void openImage(const char *xclbinPath) {
+    FileStamp stamp = stampOf(xclbinPath);
+    if (session.kernel && session.xclbin == stamp) {
+        return;
+    }
+    // Drop the old kernel before its device, and leave nothing half-built
+    // behind if loading fails.
+    session.kernel.reset();
+    session.device.reset();
+    session.xclbin = FileStamp();
+
+    std::unique_ptr<xrt::device> device(new xrt::device(0));
+    auto uuid = device->load_xclbin(xclbinPath);
+    std::unique_ptr<xrt::kernel> kernel(new xrt::kernel(*device, uuid, "krnl_automata"));
+    session.device = std::move(device);
+    session.kernel = std::move(kernel);
+    session.xclbin = stamp;
+}
+
+void loadPatterns(const char *patternsPath) {
+    FileStamp stamp = stampOf(patternsPath);
+    if (!session.patterns.empty() && session.patternsFile == stamp) {
+        return;
+    }
+    session.patterns.clear();
+    session.patternsFile = FileStamp();
+
+    std::vector<std::vector<uint8_t>> patterns = read_patterns(patternsPath);
+    if (patterns.size() < NUM_AUTOMATA) {
+        throw std::invalid_argument("Pattern file contains fewer patterns than the FPGA image requires");
+    }
+    session.patterns = std::move(patterns);
+    session.patternsFile = stamp;
+}
+
+/* Read a whole file into memory the caller provides. */
+void readFile(const char *path, char *destination, std::size_t bytes) {
+    std::FILE *file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        throw std::runtime_error(std::string("Cannot open ") + path + ": " + std::strerror(errno));
+    }
+    std::size_t got = std::fread(destination, 1, bytes, file);
+    bool atEnd = std::fgetc(file) == EOF;
+    std::fclose(file);
+    if (got != bytes || !atEnd) {
+        throw std::runtime_error(std::string("Size of ") + path + " changed while it was being read");
+    }
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jint JNICALL
@@ -209,36 +313,55 @@ Java_PostAutoFFinder_FpgaNative_run(
         UtfChars chromosome(env, chromosomePath);
         UtfChars patternsFile(env, patternsPath);
 
-        std::vector<unsigned char> input = file2CharVector(chromosome.get());
-        std::vector<std::vector<uint8_t>> patterns = read_patterns(patternsFile.get());
-        if (patterns.size() < NUM_AUTOMATA) {
-            throw std::invalid_argument("Pattern file contains fewer patterns than the FPGA image requires");
-        }
+        const bool timing = std::getenv("RELEV_JNI_TIMING") != nullptr;
+        auto clock = std::chrono::steady_clock::now();
+        auto lap = [&](const char *what) {
+            if (timing) {
+                auto now = std::chrono::steady_clock::now();
+                std::fprintf(stderr, "relev_jni: %-22s %8.1f ms\n", what,
+                        std::chrono::duration<double, std::milli>(now - clock).count());
+                clock = now;
+            }
+        };
 
-        std::size_t patternBytes = 32 * NUM_AUTOMATA;
-        std::size_t unpaddedBytes = input.size() + patternBytes;
-        std::size_t paddedBytes = ((unpaddedBytes / IO_READ_BURST) + 1) * IO_READ_BURST;
+        std::lock_guard<std::mutex> lock(sessionMutex);
+        openImage(xclbin.get());
+        loadPatterns(patternsFile.get());
+        lap("image and guides");
+
+        const std::size_t inputBytes = static_cast<std::size_t>(stampOf(chromosome.get()).size);
+        const std::size_t patternBytes = static_cast<std::size_t>(INPUT_PACKETSIZE) * NUM_AUTOMATA;
+        const std::size_t unpaddedBytes = inputBytes + patternBytes;
+        const std::size_t paddedBytes = ((unpaddedBytes / IO_READ_BURST) + 1) * IO_READ_BURST;
         if (paddedBytes > static_cast<std::size_t>(javaOutputCapacity)) {
             throw std::invalid_argument("Direct ByteBuffer is smaller than the FPGA output buffer");
         }
-
-        std::vector<char> inputBuffer(paddedBytes, 0);
-        for (int patternIndex = 0; patternIndex < NUM_AUTOMATA; patternIndex++) {
-            for (int symbolIndex = 0; symbolIndex < 23; symbolIndex++) {
-                inputBuffer[patternIndex * 32 + symbolIndex] = patterns[patternIndex][symbolIndex];
-            }
-            inputBuffer[patternIndex * 32 + 31] = edit_distance_byte(editDistance);
+        if (paddedBytes > static_cast<std::size_t>(INT32_MAX)) {
+            throw std::invalid_argument("Chromosome is too large for one FPGA invocation");
         }
-        std::memcpy(inputBuffer.data() + patternBytes, input.data(), input.size());
 
-        xrt::device device(0);
-        auto uuid = device.load_xclbin(xclbin.get());
-        xrt::kernel kernel(device, uuid, "krnl_automata");
+        xrt::device &device = *session.device;
+        xrt::kernel &kernel = *session.kernel;
         xrt::bo inputBo(device, paddedBytes, kernel.group_id(0));
         xrt::bo outputBo(device, paddedBytes, kernel.group_id(1));
 
-        inputBo.write(inputBuffer.data(), paddedBytes, 0);
+        // Build the input in place in the buffer object's host memory:
+        // pattern block, then the chromosome, then zero padding.
+        char *mappedInput = inputBo.map<char *>();
+        std::memset(mappedInput, 0, patternBytes);
+        const char distanceByte = edit_distance_byte(editDistance);
+        for (int patternIndex = 0; patternIndex < NUM_AUTOMATA; patternIndex++) {
+            for (int symbolIndex = 0; symbolIndex < 23; symbolIndex++) {
+                mappedInput[patternIndex * INPUT_PACKETSIZE + symbolIndex] =
+                        session.patterns[patternIndex][symbolIndex];
+            }
+            mappedInput[patternIndex * INPUT_PACKETSIZE + 31] = distanceByte;
+        }
+        readFile(chromosome.get(), mappedInput + patternBytes, inputBytes);
+        std::memset(mappedInput + unpaddedBytes, 0, paddedBytes - unpaddedBytes);
+        lap("read chromosome");
         inputBo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        lap("input to device");
 
         /*
          * Zero the output buffer, as the reference host does. The kernel writes
@@ -248,19 +371,22 @@ Java_PostAutoFFinder_FpgaNative_run(
          * records then decode as candidates carrying the previous invocation's
          * position base.
          */
-        std::vector<char> outputInit(paddedBytes, 0);
-        outputBo.write(outputInit.data(), paddedBytes, 0);
+        MatchPack *mappedOutput = outputBo.map<MatchPack *>();
+        std::memset(mappedOutput, 0, paddedBytes);
         outputBo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        lap("zero output");
 
         auto run = kernel(inputBo, outputBo, static_cast<int>(paddedBytes));
         run.wait();
+        lap("kernel");
         outputBo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        lap("output from device");
 
-        MatchPack *mappedOutput = outputBo.map<MatchPack *>();
         std::size_t bytesWritten = resultBytes(mappedOutput, paddedBytes);
         std::memcpy(javaOutputAddress, mappedOutput, bytesWritten);
         bytesWritten = rebasePositions(
-                javaOutputAddress, bytesWritten, paddedBytes, patternBytes, input.size());
+                javaOutputAddress, bytesWritten, paddedBytes, patternBytes, inputBytes);
+        lap("copy and rebase");
         return static_cast<jint>(bytesWritten);
     } catch (const std::exception &exception) {
         throwIOException(env, exception.what());
